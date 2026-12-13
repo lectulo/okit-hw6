@@ -2,6 +2,8 @@ import os
 import shutil
 import socket
 import time
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from subprocess import PIPE, STDOUT, Popen, TimeoutExpired
 from uuid import uuid4
@@ -13,17 +15,52 @@ from ru.hse.OperationResponse import OperationResponse
 from ru.hse.client.Client import Client
 
 
-def _wait_port(process, host: str, port: int, timeout_s: float = 12.0) -> None:
+def _wait_for_server(process, host: str, port: int, timeout_s: float = 12.0) -> None:
+    # The JAR opens the port before adding routes. Balance is registered last,
+    # and looking up the balance without a valid session does not change state.
+    path = "/account/balance"
+    probe = f"POST http://{host}:{port}{path}"
+    payload = b'{"login":"","session":0}'
+    expected_prefix = f"{OperationResponse.NOT_LOGGED}|1|".encode("ascii")
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    last_result = "no response yet"
+    while True:
         if process.poll() is not None:
-            raise RuntimeError(f"Java server exited with status {process.returncode}")
+            raise RuntimeError(
+                f"Java server exited with status {process.returncode} "
+                f"while waiting for {probe}; last probe: {last_result}"
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"Java server not ready within {timeout_s:g}s: "
+                f"{probe}; last probe: {last_result}"
+            )
+
         try:
-            with socket.create_connection((host, port), timeout=0.3):
-                return
-        except OSError:
-            time.sleep(0.1)
-    raise RuntimeError(f"Server did not start on {host}:{port} within {timeout_s}s")
+            with closing(
+                HTTPConnection(host, port, timeout=min(remaining, 0.3))
+            ) as conn:
+                conn.request(
+                    "POST", path, payload, {"Content-Type": "application/json"}
+                )
+                with conn.getresponse() as response:
+                    last_result = f"HTTP {response.status} {response.reason}"
+                    if response.status != 404:
+                        if response.status == 200:
+                            body = response.read(512)
+                            if body.startswith(expected_prefix):
+                                return
+                            last_result += f" with body {body!r}"
+                        raise RuntimeError(
+                            f"Unexpected response to {probe}: {last_result}"
+                        )
+        except (ConnectionError, TimeoutError) as error:
+            last_result = f"{type(error).__name__}: {error}"
+        except (OSError, HTTPException) as error:
+            raise RuntimeError(f"{probe} failed: {error}") from error
+
+        time.sleep(max(0, min(0.1, deadline - time.monotonic())))
 
 
 def _stop_server(process) -> None:
@@ -70,9 +107,12 @@ class TestServerClientSystem:
             ) as process:
                 try:
                     try:
-                        _wait_port(process, "127.0.0.1", 7000)
+                        _wait_for_server(process, "127.0.0.1", 7000)
                     except RuntimeError as error:
-                        pytest.fail(f"{error}\n{log_path.read_text(encoding='utf-8')}")
+                        server_log = log_path.read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                        pytest.fail(f"{error}\nJava log ({log_path}):\n{server_log}")
                     yield
                 finally:
                     _stop_server(process)

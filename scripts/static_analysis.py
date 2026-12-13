@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 CHECKS = (
-    ("Black", ["black", "--check", "--diff", "."]),
+    ("Black", ["black", "--check", "--diff", "--quiet", "."]),
     ("Flake8", ["flake8", "src", "--extend-ignore=CCR001"]),
     (
         "Flake8 Cognitive Complexity",
@@ -49,7 +49,7 @@ def main() -> int:
         report.write("# Результаты статического анализа и тестов\n")
         for index, (name, command) in enumerate(CHECKS, start=1):
             rendered = shlex.join(command)
-            print(f"\n[{index}/{len(CHECKS)}] {name}: {rendered}", flush=True)
+            print(f"\n{name}: {rendered}", flush=True)
             try:
                 result = subprocess.run(
                     command,
@@ -63,14 +63,18 @@ def main() -> int:
             except OSError as error:
                 output, status = str(error), 127
 
-            print(output.rstrip() or "(no console output)", flush=True)
+            if output:
+                print(output, end="", flush=True)
             longest = max(map(len, re.findall(r"`+", rendered + output)), default=0)
             fence = "`" * max(3, longest + 1)
             report.write(
                 f"\n## {index}. {name}\n\n"
-                f"Код завершения: **{status}**\n\n"
-                f"{fence}text\n$ {rendered}\n{output.rstrip()}\n{fence}\n"
+                f"Код завершения: {status}\n\n"
+                f"{fence}text\n$ {rendered}\n{output}"
             )
+            if output and not output.endswith("\n"):
+                report.write("\n")
+            report.write(f"{fence}\n")
             report.flush()
             if status != 0:
                 report.write(
