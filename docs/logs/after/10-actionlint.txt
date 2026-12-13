@@ -1,0 +1,3 @@
+$ <ACTIONLINT>/bin/actionlint .github/workflows/static-analysis.yml
+
+Exit code: 0

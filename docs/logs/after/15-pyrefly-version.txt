@@ -1,0 +1,4 @@
+$ pyrefly --version
+pyrefly 0.64.1
+
+Exit code: 0

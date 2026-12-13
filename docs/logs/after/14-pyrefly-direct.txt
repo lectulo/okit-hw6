@@ -1,0 +1,6 @@
+$ pyrefly check --config pyrefly.toml --summary=full --min-severity=info
+ INFO Checking project configured at `<PROJECT>/pyrefly.toml`
+ INFO 0 errors
+ INFO 11 modules (54 dependent modules); 30,548 lines (617 lines in your project, 29,931 lines in dependencies); took 0.26s; memory (physical 92.5 MiB)
+
+Exit code: 0

@@ -1,6 +1,5 @@
 .idea/
 
-# Python caches and virtual environments
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -11,7 +10,6 @@ venv/
 .virtualenv/
 virtualenv/
 
-# Server runtime files and logs
 /server/tmp/
 /server/logs/
 /server/**/*.tmp
@@ -19,3 +17,5 @@ virtualenv/
 /server/**/*.lck
 *.log
 *.log.[0-9]*
+
+/static-analysis.md

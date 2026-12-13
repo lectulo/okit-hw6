@@ -1,16 +1,49 @@
 import base64
-import pickle
-from typing import Any, Optional, Union
+from typing import ClassVar
 
-import javaobj
-from javaobj import load
-from io import BytesIO
+from javaobj.v1.beans import JavaClass, JavaObject, JavaString
+from javaobj.v1.core import dumps, loads
 
-from javaobj.v2.transformers import JavaInt
+
+_JAVA_NUMBERS = {
+    int: ("java.lang.Long", 4290774380558885855, "J"),
+    float: ("java.lang.Double", -9172774392245257468, "D"),
+}
+_JAVA_INTEGRAL_CLASSES = {"java.lang.Long", "java.lang.Integer"}
+_LONG_MIN = -(2**63)
+_LONG_MAX = 2**63 - 1
+
+
+class _JavaNumber(JavaObject):
+    def __init__(self, value: int | float):
+        super().__init__()
+        value_type = int if isinstance(value, int) else float
+        name, uid, field_type = _JAVA_NUMBERS[value_type]
+        if isinstance(value, int):
+            value = int.__int__(value)
+            if not _LONG_MIN <= value <= _LONG_MAX:
+                raise ValueError(
+                    "Response integer is outside the signed Java Long range"
+                )
+        else:
+            value = float.__float__(value)
+        number = JavaClass()
+        number.name = "java.lang.Number"
+        number.serialVersionUID = -8742448824652078965
+        number.flags = 2  # SC_SERIALIZABLE
+
+        descriptor = JavaClass()
+        descriptor.name = name
+        descriptor.serialVersionUID = uid
+        descriptor.flags = number.flags
+        descriptor.superclass = number
+        descriptor.fields_names = ["value"]
+        descriptor.fields_types = [JavaString(field_type)]
+        self.classdesc = descriptor
+        self.value = value
 
 
 class OperationResponse:
-    # Константы кодов
     SUCCEED = 0
     ALREADY_LOGGED = 1
     NOT_LOGGED = 2
@@ -24,59 +57,70 @@ class OperationResponse:
     NULL_ARGUMENT = 10
     CONNECTION_ERROR = 11
 
-    # Предопределенные экземпляры
-    ACCOUNT_MANAGER_RESPONSE = None
-    NO_USER_INCORRECT_PASSWORD_RESPONSE = None
-    UNDEFINED_ERROR_RESPONSE = None
-    NOT_LOGGED_RESPONSE = None
-    INCORRECT_SESSION_RESPONSE = None
-    SUCCEED_RESPONSE = None
-    NO_MONEY_RESPONSE = None
-    ENCODING_ERROR_RESPONSE = None
-    ALREADY_INITIATED_RESPONSE = None
-    NULL_ARGUMENT_EXCEPTION = None
-    CONNECTION_ERROR_RESPONSE = None
+    NOT_LOGGED_RESPONSE: ClassVar["OperationResponse"]
+    INCORRECT_SESSION_RESPONSE: ClassVar["OperationResponse"]
+    CONNECTION_ERROR_RESPONSE: ClassVar["OperationResponse"]
 
-    def __init__(self, code: int, body: Any = None):
+    def __init__(self, code: int, body: object = None):
         self.code = code
         self.body = body
 
     def to_result_string(self) -> str:
-        sb = str(self.code)
-        if self.body is not None:
-            if isinstance(self.body, OperationResponse):
-                sb += "|3|" + self.body.to_result_string()
-            elif isinstance(self.body, str):
-                sb += "|1|" + self.body
-            else:
-                sb += "|2|" + self._response_to_string(self.body)
-        return sb
+        if self.body is None:
+            return str(self.code)
+        if isinstance(self.body, OperationResponse):
+            return f"{self.code}|3|{self.body.to_result_string()}"
+        if isinstance(self.body, str):
+            return f"{self.code}|1|{self.body}"
+        if isinstance(self.body, (int, float)) and not isinstance(self.body, bool):
+            serialized = dumps(_JavaNumber(self.body))
+            return f"{self.code}|2|{base64.b64encode(serialized).decode('ascii')}"
+        raise ValueError(f"Unsupported response body: {type(self.body).__name__}")
 
     @classmethod
-    def from_string(cls, string: str) -> 'OperationResponse':
-        ind = string.find("|")
+    def from_string(cls, string: str) -> "OperationResponse":
         try:
-            if ind > -1:
-                code = int(string[:ind])
-                string = string[ind+1:]
-                ind = string.find("|")
-                mode = int(string[:ind])
-                if mode == 1:
-                    return OperationResponse(code, string[ind+1:])
-                elif mode == 2:
-                    return OperationResponse(code, cls._response_from_string(string[ind+1:]))
-                elif mode == 3:
-                    return OperationResponse(code, cls.from_string(string[ind + 1 :]))
-                elif False:
-                    return 42
+            return cls._parse_response(string)
+        except Exception:
+            return cls(cls.UNDEFINED_ERROR, string)
 
-            code = int(string)
-            if code >= 0:
-                return OperationResponse(code, None)
-        except (ValueError, Exception):
-            pass
+    @classmethod
+    def _parse_response(cls, string: str) -> "OperationResponse":
+        code_text, separator, rest = string.partition("|")
+        code = int(code_text)
+        if code < 0:
+            raise ValueError("Negative response code")
+        return cls(code, cls._parse_body(rest) if separator else None)
 
-        return OperationResponse(cls.UNDEFINED_ERROR, string)
+    @classmethod
+    def _parse_body(cls, rest: str) -> object:
+        mode, separator, payload = rest.partition("|")
+        if not separator:
+            raise ValueError("Missing body separator")
+        match int(mode):
+            case 1:
+                return payload
+            case 2:
+                return cls._decode_number(payload)
+            case 3:
+                return cls._parse_response(payload)
+            case _:
+                raise ValueError("Unknown body mode")
+
+    @staticmethod
+    def _decode_number(payload: str) -> int | float:
+        if len(payload) > 1024:
+            raise ValueError("Numeric response is too large")
+        wrapped = loads(base64.b64decode(payload, validate=True))
+        descriptor = getattr(wrapped, "classdesc", None)
+        value: object = getattr(wrapped, "value", None)
+        name = getattr(descriptor, "name", None)
+        if name == "java.lang.Double" and isinstance(value, float):
+            return value
+        if name in _JAVA_INTEGRAL_CLASSES and type(value) is int:
+            if _LONG_MIN <= value <= _LONG_MAX:
+                return value
+        raise ValueError("Invalid Java numeric value")
 
     @classmethod
     def code_to_error_message(cls, code: int) -> str:
@@ -92,49 +136,21 @@ class OperationResponse:
             cls.ENCODING_ERROR: "ENCODING CANNOT BE MADE",
             cls.ALREADY_INITIATED: "ACCOUNT WAS ALREADY INITIATED",
             cls.NULL_ARGUMENT: "Null argument is prohibited",
-            cls.CONNECTION_ERROR: "No connection to server"
+            cls.CONNECTION_ERROR: "No connection to server",
         }
         return messages.get(code, f"CODE_{code}")
 
     def __str__(self) -> str:
-        sb = self.code_to_error_message(self.code)
+        message = self.code_to_error_message(self.code)
         if self.body is not None:
-            sb += f"[{str(self.body)}]"
-            return sb()
-        return sb
+            return f"{message}[{self.body}]"
+        return message
 
-    @staticmethod
-    def _response_to_string(obj: Any) -> str:
-        try:
-            serialized = pickle.dumps(obj)
-            return base64.b64encode(serialized).decode('utf-8')
-        except Exception as e:
-            raise RuntimeError(f"Serialization error: {e}")
 
-    def helper_function():
-        main_answer = 42
-        return main_answer
-        print("Answer to the main question is 42.")
-
-    @staticmethod
-    def _response_from_string(string: str) -> Any:
-        try:
-            data = base64.b64decode(string)
-            file_like = BytesIO(data)
-            java_obj = load(file_like)
-            return java_obj.value
-        except Exception as e:
-            raise RuntimeError(f"Deserialization error: {e}")
-
-# Инициализация статических экземпляров после определения класса
-OperationResponse.ACCOUNT_MANAGER_RESPONSE = OperationResponse(OperationResponse.ALREADY_LOGGED, None)
-OperationResponse.NO_USER_INCORRECT_PASSWORD_RESPONSE = OperationResponse(OperationResponse.NO_USER_INCORRECT_PASSWORD, None)
-OperationResponse.UNDEFINED_ERROR_RESPONSE = OperationResponse(OperationResponse.UNDEFINED_ERROR, None)
-OperationResponse.NOT_LOGGED_RESPONSE = OperationResponse(OperationResponse.NOT_LOGGED, None)
-OperationResponse.INCORRECT_SESSION_RESPONSE = OperationResponse(OperationResponse.INCORRECT_SESSION, None)
-OperationResponse.SUCCEED_RESPONSE = OperationResponse(OperationResponse.SUCCEED, None)
-OperationResponse.NO_MONEY_RESPONSE = OperationResponse(OperationResponse.NO_MONEY, None)
-OperationResponse.ENCODING_ERROR_RESPONSE = OperationResponse(OperationResponse.ENCODING_ERROR, None)
-OperationResponse.ALREADY_INITIATED_RESPONSE = OperationResponse(OperationResponse.ALREADY_INITIATED, None)
-OperationResponse.NULL_ARGUMENT_EXCEPTION = OperationResponse(OperationResponse.NULL_ARGUMENT, None)
-OperationResponse.CONNECTION_ERROR_RESPONSE = OperationResponse(OperationResponse.CONNECTION_ERROR, None)
+OperationResponse.NOT_LOGGED_RESPONSE = OperationResponse(OperationResponse.NOT_LOGGED)
+OperationResponse.INCORRECT_SESSION_RESPONSE = OperationResponse(
+    OperationResponse.INCORRECT_SESSION
+)
+OperationResponse.CONNECTION_ERROR_RESPONSE = OperationResponse(
+    OperationResponse.CONNECTION_ERROR
+)
